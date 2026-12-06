@@ -149,6 +149,7 @@ arclm/
 - **`llama-bench` doğrulaması:** Geliştirme ortamında `/home/noelbaba/src/llama.cpp/build/bin/llama-bench` derli değildir; kıyaslama (`bench`) çalıştırma ve JSON ayrıştırma akışı yalnızca mock ikili ve örnek çıktıyla test edilmiştir. Gerçek kullanım için `llama.cpp` kök dizininde `cmake --build build --target llama-bench` ile derlenmesi gerekir.
 - **TUI testi:** Ratatui arayüzü yalnızca `ratatui::backend::TestBackend` ile otomatik test edilmiştir; gerçek bir TTY oturumunda uzun süreli etkileşimli kullanım, terminal yeniden boyutlandırma ve yoğun log akışı altında henüz doğrulanmamıştır.
 - **`llama-server` güvenliği:** `llama-server` kimlik doğrulamasızdır; `127.0.0.1` dışındaki dinleme adreslerinde (`0.0.0.0` vb.) erişim denetimi için ters vekil veya güvenlik duvarı kullanılmalıdır.
+- **İndirme doğrulaması:** Beklenen SHA-256 Hugging Face'ten (`X-Linked-Etag` / `ETag` başlığı veya tree API `lfs.oid`) alınamazsa bütünlük doğrulaması atlanır ve kullanıcıya uyarı gösterilir; bu durumda indirilen dosya hash ile karşılaştırılmamış olur. SHA-256 uyuşmazlığında ise bozuk `.part` dosyası silinir ve yeniden indirme gerekir.
 - **VRAM tahmini:** `-ngl` ve MiB tahmini GGUF tensör boyutlarına, KV önbellek hesabına ve sabit hesaplama tamponu yaklaşımına dayanır; sürücü sürümüne, bağlam uzunluğuna ve paralel slot sayısına göre gerçek VRAM tüketimi farklılık gösterebilir.
 
 ## Kaynak atfı

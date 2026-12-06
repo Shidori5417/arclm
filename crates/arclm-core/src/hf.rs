@@ -528,10 +528,17 @@ fn verify_sha256(
             if expected.eq_ignore_ascii_case(actual_sha) {
                 Ok((true, None))
             } else {
+                // Bozuk `.part` dosyası bir sonraki çalıştırmada devam edilip aynı hatayla
+                // takılmasın diye silinir.
+                let cleanup = match std::fs::remove_file(part_path) {
+                    Ok(()) => "bozuk kısmi dosya silindi, yeniden deneyin".to_owned(),
+                    Err(e) => format!(
+                        "bozuk kısmi dosya silinemedi ({e}); lütfen elle silin: {}",
+                        part_path.display()
+                    ),
+                };
                 Err(Error::Download(format!(
-                    "SHA-256 doğrulama başarısız: beklenen {expected}, hesaplanan {actual_sha} \
-                     (.part dosyası yeniden adlandırılmadı: {})",
-                    part_path.display()
+                    "SHA-256 doğrulama başarısız: beklenen {expected}, hesaplanan {actual_sha}; {cleanup}"
                 )))
             }
         }
@@ -786,36 +793,51 @@ mod tests {
         assert_eq!(std::fs::read(&res.path).expect("oku"), payload);
     }
 
-    #[test]
-    fn mock_sha256_yanlis_hash_hata_ve_part_korunur() {
-        let payload: Vec<u8> = b"gercek gguf icerigi".to_vec();
-        let wrong_sha = "0".repeat(64);
+    /// Her bağlantıda sırayla `(etag, gövde)` yanıtı veren yerel sunucu. Her bağlantının
+    /// gördüğü `Range` başlığını (varsa) döndürür.
+    fn spawn_mock_hf_sirali(
+        yanitlar: Vec<(String, Vec<u8>)>,
+    ) -> (String, thread::JoinHandle<Vec<Option<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
-
-        let payload_srv = payload.clone();
-        let server = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
+        let handle = thread::spawn(move || {
+            let mut range_basliklari = Vec::new();
+            for (etag, govde) in yanitlar {
+                let (mut stream, _) = listener.accept().expect("accept");
                 let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut range = None;
                 loop {
                     let mut line = String::new();
                     let n = reader.read_line(&mut line).unwrap_or(0);
                     if n == 0 || line == "\r\n" || line == "\n" {
                         break;
                     }
+                    if line.to_ascii_lowercase().starts_with("range:") {
+                        range = Some(line.trim().to_owned());
+                    }
                 }
+                range_basliklari.push(range);
                 let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"{wrong_sha}\"\r\nConnection: close\r\n\r\n",
-                    payload_srv.len()
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"{etag}\"\r\nConnection: close\r\n\r\n",
+                    govde.len()
                 );
                 let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(&payload_srv);
+                let _ = stream.write_all(&govde);
             }
+            range_basliklari
         });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn mock_sha256_yanlis_hash_hata_ve_part_silinir() {
+        let payload: Vec<u8> = b"gercek gguf icerigi".to_vec();
+        let wrong_sha = "0".repeat(64);
+        let (base_url, server) = spawn_mock_hf_sirali(vec![(wrong_sha, payload)]);
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let req = DownloadRequest {
-            base_url: format!("http://{addr}"),
+            base_url,
             repo: "org/repo".into(),
             filename: "bozuk.gguf".into(),
             revision: "main".into(),
@@ -826,9 +848,58 @@ mod tests {
         let err = download_gguf(&req, None, |_| {}).expect_err("yanlış SHA-256 hata vermeli");
         server.join().expect("server");
 
-        assert!(err.to_string().contains("SHA-256"));
+        let mesaj = err.to_string();
+        assert!(mesaj.contains("SHA-256"), "mesaj: {mesaj}");
+        assert!(
+            mesaj.contains("bozuk kısmi dosya silindi, yeniden deneyin"),
+            "mesaj: {mesaj}"
+        );
         assert!(!tmp.path().join("bozuk.gguf").exists());
-        assert!(tmp.path().join("bozuk.gguf.part").exists());
+        assert!(
+            !tmp.path().join("bozuk.gguf.part").exists(),
+            "bozuk .part dosyası silinmeliydi"
+        );
+    }
+
+    #[test]
+    fn mock_sha256_yanlis_hash_sonra_ikinci_calistirma_sifirdan_basarili() {
+        let payload: Vec<u8> = (0..6_000).map(|i| ((i * 31) % 253) as u8).collect();
+        let dogru_sha = sha256_bytes(&payload);
+        let yanlis_sha = "f".repeat(64);
+        // 1. çalıştırma yanlış hash, 2. çalıştırma doğru hash döner.
+        let (base_url, server) = spawn_mock_hf_sirali(vec![
+            (yanlis_sha, payload.clone()),
+            (dogru_sha.clone(), payload.clone()),
+        ]);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let req = DownloadRequest {
+            base_url,
+            repo: "org/repo".into(),
+            filename: "tekrar.gguf".into(),
+            revision: "main".into(),
+            dest_dir: tmp.path().to_path_buf(),
+            token: None,
+        };
+
+        let ilk = download_gguf(&req, None, |_| {});
+        assert!(ilk.is_err(), "ilk çalıştırma SHA-256 hatası vermeli");
+        assert!(!tmp.path().join("tekrar.gguf.part").exists());
+
+        let ikinci = download_gguf(&req, None, |_| {}).expect("ikinci çalıştırma başarılı olmalı");
+        let range_basliklari = server.join().expect("server");
+
+        // İkinci çalıştırma `.part` olmadığı için Range göndermeden sıfırdan indirmeli.
+        assert_eq!(range_basliklari.len(), 2);
+        assert!(
+            range_basliklari[1].is_none(),
+            "ikinci istekte Range olmamalı"
+        );
+        assert!(!ikinci.resumed);
+        assert!(ikinci.sha256_verified);
+        assert!(ikinci.warning.is_none());
+        assert_eq!(ikinci.sha256, dogru_sha);
+        assert_eq!(std::fs::read(&ikinci.path).expect("oku"), payload);
     }
 
     #[test]
