@@ -91,9 +91,10 @@ impl FitStatus {
 pub struct VramEstimate {
     /// Kullanılabilir VRAM bütçesi (MiB).
     pub budget_mib: u64,
-    /// Toplam model katman sayısı (`block_count`).
+    /// Toplam model katman sayısı (`block_count`, tekrar eden bloklar).
     pub total_layers: u32,
-    /// Önerilen `--n-gpu-layers` (`0..=total_layers` veya tam offload için `total_layers` / `99`).
+    /// Önerilen `--n-gpu-layers` (`0` = yalnızca CPU, `2..=total_layers` = kısmi offload
+    /// \[çıkış + `ngl - 1` blok\], `total_layers + 1` = tam offload \[tüm bloklar + çıkış\]).
     pub recommended_ngl: u32,
     /// Sığma durumu.
     pub status: FitStatus,
@@ -109,6 +110,20 @@ pub struct VramEstimate {
     pub estimated_used_mib: f64,
     /// Kullanılan etkili bağlam boyutu.
     pub effective_ctx: u32,
+}
+
+impl VramEstimate {
+    /// Tam offload için gereken en büyük `--n-gpu-layers` değeri (`total_layers + 1`).
+    ///
+    /// `llama.cpp` çıkış katmanını `n_layer_all + 1` toplam içinde sayar
+    /// (`src/llama-model.cpp:1803-1828`, `2577-2580`).
+    pub fn max_ngl(&self) -> u32 {
+        if self.total_layers == 0 {
+            0
+        } else {
+            self.total_layers.saturating_add(1)
+        }
+    }
 }
 
 /// Bir GGUF modeli için VRAM offload katman tahmini yapar.
@@ -156,10 +171,28 @@ pub fn estimate_vram_offload(meta: &GgufMetadata, budget: VramBudget) -> VramEst
         }
     };
 
-    // Çıkış başlığı (output.weight) tam offload'da GPU'ya taşınır (~non_layer / 2)
-    let output_head_mib = match meta.non_layer_bytes {
-        Some(b) if b > 0 => (b as f64 * 0.5) / MIB,
-        _ => (meta.file_size_bytes as f64 * 0.05) / MIB,
+    // Çıkış katmanı boyutu (output.weight; bağlı/tied modellerde token_embd.weight kopyası).
+    //
+    // llama.cpp kaynak doğrulaması (`/home/noelbaba/src/llama.cpp`):
+    // - `src/llama-model.cpp:1819`: `pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };`
+    //   Giriş gömme katmanı (`token_embd.weight`) her zaman CPU'da kalır.
+    // - `src/llama-model.cpp:1803-1804,1822-1828`:
+    //   `i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);`
+    //   `act_gpu_layers = std::min(n_gpu_layers, n_layer_all + 1);`
+    //   Tekrar eden katmanlar `0..n_layer_all-1`, çıkış katmanı ise `il = n_layer_all`
+    //   indeksiyle atanır (`pimpl->dev_output = get_layer_buft_list(n_layer_all)`).
+    // - `src/llama-model.cpp:2155-2158,2577-2580`: `max_offloadable_layers = n_layer_all + 1`;
+    //   `n_gpu_layers >= 1` olduğunda çıkış katmanı GPU'ya gider, kalan `n_gpu_layers - 1`
+    //   slot tekrar eden bloklara ayrılır. Tüm bloklar + çıkış için `n_layer_all + 1` gerekir.
+    // - `src/llama-model-loader.cpp:1260-1263`: `output.weight` yoksa (tied), `token_embd.weight`
+    //   `TENSOR_DUPLICATED` ile `LLM_TENSOR_OUTPUT` olarak çıkış katmanına kopyalanır.
+    let output_head_mib = match meta.effective_output_bytes() {
+        Some(b) if b > 0 => b as f64 / MIB,
+        _ => match meta.non_layer_bytes {
+            // Eski/sentetik üstveride tensör ayrımı yoksa güvenli geriye dönüş
+            Some(b) if b > 0 => (b as f64 * 0.5) / MIB,
+            _ => (meta.file_size_bytes as f64 * 0.05) / MIB,
+        },
     };
 
     // Katman başına KV önbellek boyutu:
@@ -197,7 +230,8 @@ pub fn estimate_vram_offload(meta: &GgufMetadata, budget: VramBudget) -> VramEst
         };
     }
 
-    // Önce tüm katmanlar + çıkış başlığı sığıyor mu kontrol et
+    // Önce tüm tekrar eden katmanlar + çıkış başlığı sığıyor mu kontrol et.
+    // llama.cpp'de tam offload için `-ngl = n_layer + 1` gerekir (`llama-model.cpp:1803,2579`).
     let full_weights_mib = layer_weight_mib * f64::from(total_layers) + output_head_mib;
     let full_kv_mib = layer_kv_mib * f64::from(total_layers);
     let full_total_mib = full_weights_mib + full_kv_mib + compute_overhead_mib;
@@ -206,7 +240,7 @@ pub fn estimate_vram_offload(meta: &GgufMetadata, budget: VramBudget) -> VramEst
         return VramEstimate {
             budget_mib: usable_mib,
             total_layers,
-            recommended_ngl: total_layers,
+            recommended_ngl: total_layers.saturating_add(1),
             status: FitStatus::FullOffload,
             per_layer_mib,
             weights_vram_mib: full_weights_mib,
@@ -217,12 +251,19 @@ pub fn estimate_vram_offload(meta: &GgufMetadata, budget: VramBudget) -> VramEst
         };
     }
 
-    // Kısmi offload: kullanılabilir alandan hesaplama tamponunu düş, katman başına böl
-    let remaining_for_layers = (usable_f - compute_overhead_mib).max(0.0);
-    let fit_layers = (remaining_for_layers / per_layer_mib).floor() as u32;
-    let recommended_ngl = fit_layers.min(total_layers);
+    // Kısmi offload: `llama-model.cpp:1803-1828` gereği `n_gpu_layers >= 1` iken çıkış katmanı
+    // (`il = n_layer_all`) her zaman GPU'ya ilk olarak alınır; kalan `n_gpu_layers - 1` slot
+    // tekrar eden bloklara gider. Bu yüzden önce hesaplama tamponu + çıkış katmanını düşüp
+    // sığan tekrar eden blok sayısını (`fit_repeating`) buluyoruz.
+    let remaining_for_repeating = usable_f - compute_overhead_mib - output_head_mib;
+    let fit_repeating = if remaining_for_repeating > 0.0 {
+        ((remaining_for_repeating / per_layer_mib).floor() as u32)
+            .min(total_layers.saturating_sub(1))
+    } else {
+        0
+    };
 
-    if recommended_ngl == 0 {
+    if fit_repeating == 0 {
         VramEstimate {
             budget_mib: usable_mib,
             total_layers,
@@ -236,19 +277,16 @@ pub fn estimate_vram_offload(meta: &GgufMetadata, budget: VramBudget) -> VramEst
             effective_ctx,
         }
     } else {
-        let weights_vram_mib = layer_weight_mib * f64::from(recommended_ngl);
-        let kv_cache_vram_mib = layer_kv_mib * f64::from(recommended_ngl);
+        // `-ngl = fit_repeating + 1` (fit_repeating blok + çıkış katmanı)
+        let recommended_ngl = fit_repeating.saturating_add(1);
+        let weights_vram_mib = output_head_mib + layer_weight_mib * f64::from(fit_repeating);
+        let kv_cache_vram_mib = layer_kv_mib * f64::from(fit_repeating);
         let estimated_used_mib = weights_vram_mib + kv_cache_vram_mib + compute_overhead_mib;
-        let status = if recommended_ngl >= total_layers {
-            FitStatus::FullOffload
-        } else {
-            FitStatus::PartialOffload
-        };
         VramEstimate {
             budget_mib: usable_mib,
             total_layers,
             recommended_ngl,
-            status,
+            status: FitStatus::PartialOffload,
             per_layer_mib,
             weights_vram_mib,
             kv_cache_vram_mib,
@@ -300,28 +338,63 @@ mod tests {
             parameter_count: 8_000_000_000,
             per_layer_bytes: Some(per_layer_bytes),
             non_layer_bytes: Some(non_layer_bytes),
+            output_weight_bytes: Some(non_layer_bytes / 2),
+            token_embd_bytes: Some(non_layer_bytes / 2),
             total_tensor_bytes: file_size,
         }
     }
 
     #[test]
     fn kucuk_8b_q4_model_arc_a750_tam_offload() {
-        // ~4.7 GiB 8B Q4_K_M model: 32 katman x 135 MiB = 4320 MiB + ~400 MiB çıkış/emb
+        // ~4.7 GiB 8B Q4_K_M model: 32 katman x 135 MiB = 4320 MiB + 200 MiB çıkış + 200 MiB embd (CPU)
         let meta = sample_meta(32, 135, 400, 32, 8, 4096, 8192);
         let est = estimate_vram_offload(&meta, VramBudget::default());
         assert_eq!(est.status, FitStatus::FullOffload);
-        assert_eq!(est.recommended_ngl, 32);
+        // llama.cpp'de tam offload = n_layer + 1 (çıkış katmanı dahil)
+        assert_eq!(est.recommended_ngl, 33);
+        assert_eq!(est.max_ngl(), 33);
         assert!(est.estimated_used_mib <= est.budget_mib as f64);
     }
 
     #[test]
     fn buyuk_14b_q4_model_kismi_offload() {
-        // ~9.0 GiB 14B Q4_K_M model: 40 katman x 215 MiB = 8600 MiB
+        // ~9.0 GiB 14B Q4_K_M model: 40 katman x 215 MiB = 8600 MiB + 300 MiB çıkış
         let meta = sample_meta(40, 215, 600, 40, 8, 5120, 32768);
         let est = estimate_vram_offload(&meta, VramBudget::default());
         assert_eq!(est.status, FitStatus::PartialOffload);
-        assert!(est.recommended_ngl > 20 && est.recommended_ngl < 40);
+        assert!(est.recommended_ngl > 20 && est.recommended_ngl <= 40);
         assert!(est.estimated_used_mib <= est.budget_mib as f64);
+        // Kısmi offload da çıkış katmanını (300 MiB) ağırlık VRAM'ine dahil etmeli
+        let repeating = est.recommended_ngl - 1;
+        let expected_weights = 300.0 + 215.0 * f64::from(repeating);
+        assert!((est.weights_vram_mib - expected_weights).abs() < 0.01);
+    }
+
+    #[test]
+    fn token_embd_cpuda_kalir_ve_output_dogrudan_okunur() {
+        // Büyük token_embd (1000 MiB) CPU'da kalmalı, yalnızca output.weight (250 MiB) VRAM'e sayılmalı
+        let mut meta = sample_meta(32, 130, 1250, 32, 8, 4096, 8192);
+        meta.token_embd_bytes = Some(1000 * 1024 * 1024);
+        meta.output_weight_bytes = Some(250 * 1024 * 1024);
+
+        let est = estimate_vram_offload(&meta, VramBudget::default());
+        assert_eq!(est.status, FitStatus::FullOffload);
+        assert_eq!(est.recommended_ngl, 33);
+        // 32 * 130 + 250 = 4410 MiB (non_layer * 0.5 olsaydı 625 MiB sayacaktı)
+        assert!((est.weights_vram_mib - 4410.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn tied_model_output_yoksa_token_embd_boyutunu_kullanir() {
+        let mut meta = sample_meta(32, 130, 380, 32, 8, 4096, 8192);
+        meta.output_weight_bytes = None;
+        meta.token_embd_bytes = Some(380 * 1024 * 1024);
+
+        let est = estimate_vram_offload(&meta, VramBudget::default());
+        assert_eq!(est.status, FitStatus::FullOffload);
+        assert_eq!(est.recommended_ngl, 33);
+        // 32 * 130 + 380 = 4540 MiB
+        assert!((est.weights_vram_mib - 4540.0).abs() < 0.01);
     }
 
     #[test]

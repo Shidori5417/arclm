@@ -327,6 +327,7 @@ impl App {
             ctx_size: self.srv_ctx,
             threads: self.srv_threads,
         };
+        let host_warning = params.non_loopback_warning();
         match LlamaServer::start(&self.config.llama_server_path, params) {
             Ok(srv) => {
                 self.server = Some(srv);
@@ -334,10 +335,13 @@ impl App {
                 self.metrics = ServerMetrics::default();
                 self.log_auto_scroll = true;
                 self.tab = Tab::Server;
-                self.status_message = Some(format!(
-                    "llama-server başlatıldı: {} (port {})",
-                    entry.filename, self.srv_port
-                ));
+                self.status_message = Some(match host_warning {
+                    Some(warn) => warn,
+                    None => format!(
+                        "llama-server başlatıldı: {} (port {})",
+                        entry.filename, self.srv_port
+                    ),
+                });
             }
             Err(e) => {
                 self.health = HealthStatus::Error(e.to_string());
@@ -423,11 +427,21 @@ impl App {
                 let _ = tx_prog.send(WorkerMsg::DownloadProgress(msg));
             });
             let msg = match result {
-                Ok(r) => Ok(format!(
-                    "İndirildi: {} ({})",
-                    r.path.display(),
-                    format_bytes(r.total_bytes)
-                )),
+                Ok(r) => {
+                    if let Some(warn) = r.warning {
+                        Ok(format!(
+                            "İndirildi: {} ({}) — {warn}",
+                            r.path.display(),
+                            format_bytes(r.total_bytes)
+                        ))
+                    } else {
+                        Ok(format!(
+                            "İndirildi (SHA-256 doğrulandı): {} ({})",
+                            r.path.display(),
+                            format_bytes(r.total_bytes)
+                        ))
+                    }
+                }
                 Err(e) => Err(e.to_string()),
             };
             let _ = tx.send(WorkerMsg::DownloadFinished(msg));
@@ -437,10 +451,11 @@ impl App {
     fn adjust_param(&mut self, delta: i32) {
         match self.active_param {
             0 => {
-                // ngl
+                // ngl (tam offload = block_count + 1, çıkış katmanı dahil)
                 let max_layers = self
                     .selected_model_entry()
                     .and_then(|m| m.metadata.block_count)
+                    .map(|n| n.saturating_add(1))
                     .unwrap_or(99);
                 self.srv_ngl = (self.srv_ngl as i32 + delta).clamp(0, max_layers as i32) as u32;
             }
@@ -818,5 +833,33 @@ mod tests {
 
         app.handle_key(KeyEvent::from(KeyCode::Char('q')));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn loopback_disi_host_tui_sunucu_sekmesinde_uyari_gosterir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = Config {
+            model_dirs: vec![tmp.path().to_path_buf()],
+            db_path: tmp.path().join("bench.db"),
+            default_host: "0.0.0.0".to_owned(),
+            ..Config::default()
+        };
+        let mut app = App::new(cfg);
+        app.tab = Tab::Server;
+        let backend = TestBackend::new(110, 32);
+        let mut terminal = Terminal::new(backend).expect("term");
+        terminal.draw(|f| app.render(f)).expect("draw server tab");
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            rendered.contains("kimlik doğrulamasız"),
+            "0.0.0.0 için TUI güvenlik uyarısı görünmeli"
+        );
     }
 }

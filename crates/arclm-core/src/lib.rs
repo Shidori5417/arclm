@@ -29,6 +29,6 @@ pub use hf::{DownloadProgress, DownloadRequest, DownloadResult, download_gguf};
 pub use library::{LibraryScan, ModelEntry, resolve_model_path, scan_library};
 pub use server::{
     HealthStatus, LlamaBackend, LlamaServer, ServerMetrics, ServerParams, detect_backend,
-    fetch_health, fetch_metrics,
+    fetch_health, fetch_metrics, is_loopback_host, non_loopback_host_warning,
 };
 pub use vram::{FitStatus, KvCacheType, VramBudget, VramEstimate, estimate_vram_offload};

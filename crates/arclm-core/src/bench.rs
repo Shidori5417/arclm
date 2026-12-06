@@ -355,13 +355,14 @@ impl BenchStore {
 
     /// Belirli bir model adı alt-dizesine uyan kayıtları üretim hızına (tok/s) göre sıralı döndürür.
     pub fn compare_model(&self, model_filter: &str) -> Result<Vec<BenchRun>> {
-        let pattern = format!("%{model_filter}%");
+        let escaped = escape_like_pattern(model_filter);
+        let pattern = format!("%{escaped}%");
         let mut stmt = self.conn.prepare(
             "SELECT id, created_at, model_name, model_path, model_type, model_size,
                     backends, gpu_info, n_gpu_layers, n_threads, n_prompt, n_gen,
                     prompt_ts, prompt_stddev, gen_ts, gen_stddev, notes
              FROM bench_runs
-             WHERE lower(model_name) LIKE lower(?1)
+             WHERE lower(model_name) LIKE lower(?1) ESCAPE '\\'
              ORDER BY gen_ts DESC",
         )?;
         let rows = stmt.query_map([pattern], map_row)?;
@@ -379,6 +380,21 @@ impl BenchStore {
             .execute("DELETE FROM bench_runs WHERE id = ?1", [id])?;
         Ok(affected > 0)
     }
+}
+
+/// SQLite `LIKE ... ESCAPE '\'` için `\`, `%` ve `_` karakterlerini kaçırır.
+fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BenchRun> {
@@ -478,6 +494,35 @@ mod tests {
 
         assert!(store.delete(id1).expect("delete"));
         assert_eq!(store.list_all().expect("list").len(), 1);
+    }
+
+    #[test]
+    fn compare_model_like_joker_karakterlerini_kacirir() {
+        let store = BenchStore::open_in_memory().expect("db");
+        let params =
+            BenchParams::with_defaults(PathBuf::from("/models/qwen2.5-7b-q4_k_m.gguf"), 28, 8);
+        let base = parse_llama_bench_json(SAMPLE_JSON, &params).expect("parse");
+
+        let mut underscore_real = base.clone();
+        underscore_real.model_name = "qwen2.5-7b-q4_k_m.gguf".into();
+        let mut underscore_fake = base.clone();
+        underscore_fake.model_name = "qwen2.5-7b-q4XkXm.gguf".into();
+        let mut percent_model = base.clone();
+        percent_model.model_name = "model-100%-quant.gguf".into();
+
+        store.insert(&underscore_real).expect("insert 1");
+        store.insert(&underscore_fake).expect("insert 2");
+        store.insert(&percent_model).expect("insert 3");
+
+        // `_` tek karakter jokeri gibi davranmamalı
+        let by_underscore = store.compare_model("q4_k").expect("compare _");
+        assert_eq!(by_underscore.len(), 1);
+        assert_eq!(by_underscore[0].model_name, "qwen2.5-7b-q4_k_m.gguf");
+
+        // `%` tüm satırları eşlememeli
+        let by_percent = store.compare_model("%").expect("compare %");
+        assert_eq!(by_percent.len(), 1);
+        assert_eq!(by_percent[0].model_name, "model-100%-quant.gguf");
     }
 
     #[cfg(unix)]

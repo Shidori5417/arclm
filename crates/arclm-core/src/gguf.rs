@@ -69,6 +69,13 @@ pub struct GgufMetadata {
     pub per_layer_bytes: Option<u64>,
     /// Katman dışı ağırlık boyutu (gömme + çıkış katmanı, bayt).
     pub non_layer_bytes: Option<u64>,
+    /// Çıkış katmanı ağırlık boyutu (`output.weight` ve varsa bias/norm, bayt; bağlı/tied modellerde `None`).
+    #[serde(default)]
+    pub output_weight_bytes: Option<u64>,
+    /// Giriş gömme katmanı boyutu (`token_embd.weight`, bayt; llama.cpp'de giriş CPU'da kalır,
+    /// ancak `output.weight` yoksa tied çıkış olarak GPU'ya kopyalanır).
+    #[serde(default)]
+    pub token_embd_bytes: Option<u64>,
     /// Tensör verilerinin toplam tahmini boyutu (bayt).
     pub total_tensor_bytes: u64,
 }
@@ -119,6 +126,17 @@ impl GgufMetadata {
             .or(self.head_count)
             .filter(|&v| v > 0)
             .unwrap_or(8)
+    }
+
+    /// Çıkış katmanının GPU'ya aktarılacak bayt boyutu.
+    ///
+    /// Ayrı `output.weight` varsa onun boyutunu, yoksa (tied embedding)
+    /// `llama.cpp`'nin `TENSOR_DUPLICATED` ile çıkış katmanına kopyaladığı
+    /// `token_embd.weight` boyutunu döndürür.
+    pub fn effective_output_bytes(&self) -> Option<u64> {
+        self.output_weight_bytes
+            .filter(|&b| b > 0)
+            .or_else(|| self.token_embd_bytes.filter(|&b| b > 0))
     }
 }
 
@@ -211,6 +229,11 @@ pub fn parse_gguf_reader<R: Read + Seek>(
     let mut total_tensor_bytes: u64 = 0;
     let mut layer_bytes_map: HashMap<u32, u64> = HashMap::new();
     let mut non_layer_bytes_acc: u64 = 0;
+    let mut has_output_weight = false;
+    let mut output_weight_acc: u64 = 0;
+    let mut output_norm_acc: u64 = 0;
+    let mut has_token_embd = false;
+    let mut token_embd_acc: u64 = 0;
     let mut quant_byte_counts: HashMap<u32, u64> = HashMap::new();
 
     for _ in 0..tensor_count {
@@ -239,6 +262,23 @@ pub fn parse_gguf_reader<R: Read + Seek>(
             *quant_byte_counts.entry(ggml_type).or_insert(0) += t_bytes;
         } else {
             non_layer_bytes_acc = non_layer_bytes_acc.saturating_add(t_bytes);
+            match t_name.as_str() {
+                "output.weight" => {
+                    has_output_weight = true;
+                    output_weight_acc = output_weight_acc.saturating_add(t_bytes);
+                }
+                "output.bias" => {
+                    output_weight_acc = output_weight_acc.saturating_add(t_bytes);
+                }
+                "output_norm.weight" | "output_norm.bias" => {
+                    output_norm_acc = output_norm_acc.saturating_add(t_bytes);
+                }
+                "token_embd.weight" => {
+                    has_token_embd = true;
+                    token_embd_acc = token_embd_acc.saturating_add(t_bytes);
+                }
+                _ => {}
+            }
             if quant_byte_counts.is_empty() {
                 *quant_byte_counts.entry(ggml_type).or_insert(0) += t_bytes;
             }
@@ -254,6 +294,16 @@ pub fn parse_gguf_reader<R: Read + Seek>(
 
     let non_layer_bytes = if total_tensor_bytes > 0 {
         Some(non_layer_bytes_acc)
+    } else {
+        None
+    };
+    let output_weight_bytes = if has_output_weight {
+        Some(output_weight_acc.saturating_add(output_norm_acc))
+    } else {
+        None
+    };
+    let token_embd_bytes = if has_token_embd {
+        Some(token_embd_acc)
     } else {
         None
     };
@@ -300,6 +350,8 @@ pub fn parse_gguf_reader<R: Read + Seek>(
         parameter_count,
         per_layer_bytes,
         non_layer_bytes,
+        output_weight_bytes,
+        token_embd_bytes,
         total_tensor_bytes,
     })
 }
@@ -798,6 +850,38 @@ pub(crate) mod tests {
         assert!(meta.parameter_count > 0);
         assert!(meta.per_layer_bytes.is_some());
         assert!(meta.non_layer_bytes.is_some());
+        assert_eq!(
+            meta.output_weight_bytes,
+            Some(ggml_tensor_bytes(3584 * 64, 14))
+        );
+        assert_eq!(
+            meta.token_embd_bytes,
+            Some(ggml_tensor_bytes(3584 * 64, 12))
+        );
+        assert_eq!(meta.effective_output_bytes(), meta.output_weight_bytes);
+    }
+
+    #[test]
+    fn tied_output_yoksa_token_embd_kullanilir() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&3u64.to_le_bytes()); // token_embd + blk.0 + output_norm (output.weight yok)
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        push_kv_str(&mut buf, "general.architecture", "qwen2");
+        push_kv_u32(&mut buf, "qwen2.block_count", 1);
+
+        push_tensor(&mut buf, "token_embd.weight", &[2048, 1024], 12, 0);
+        push_tensor(&mut buf, "blk.0.attn_q.weight", &[2048, 2048], 12, 0);
+        push_tensor(&mut buf, "output_norm.weight", &[2048], 0, 0);
+
+        let mut cursor = Cursor::new(&buf);
+        let meta = parse_gguf_reader(&mut cursor, Path::new("tied.gguf"), 100_000_000)
+            .expect("tied gguf ayrıştırılmalı");
+        assert_eq!(meta.output_weight_bytes, None);
+        let expected_embd = ggml_tensor_bytes(2048 * 1024, 12);
+        assert_eq!(meta.token_embd_bytes, Some(expected_embd));
+        assert_eq!(meta.effective_output_bytes(), Some(expected_embd));
     }
 
     #[test]

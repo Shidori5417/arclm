@@ -46,7 +46,7 @@ pub fn cmd_list(cfg: &Config, json: bool) -> Result<()> {
             .map(|c| c.to_string())
             .unwrap_or_else(|| "—".to_owned());
         let ngl_str = if m.vram.total_layers > 0 {
-            format!("{}/{}", m.vram.recommended_ngl, m.vram.total_layers)
+            format!("{}/{}", m.vram.recommended_ngl, m.vram.max_ngl())
         } else {
             "—".to_owned()
         };
@@ -147,8 +147,10 @@ pub fn cmd_info(
     );
     println!("  Durum            : {}", vram.status.label());
     println!(
-        "  Önerilen -ngl    : {} / {}",
-        vram.recommended_ngl, vram.total_layers
+        "  Önerilen -ngl    : {} / {} ({} blok + çıkış)",
+        vram.recommended_ngl,
+        vram.max_ngl(),
+        vram.total_layers
     );
     println!(
         "  Tahmini VRAM     : {:.0} MiB / {} MiB (ağırlık {:.0} + KV {:.0} + tampon {:.0})",
@@ -220,6 +222,9 @@ pub fn cmd_serve(
         params.ctx_size,
         params.threads
     );
+    if let Some(warn) = params.non_loopback_warning() {
+        eprintln!("  ! {warn}");
+    }
     println!("  Durdurmak için Ctrl+C basın.\n");
 
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -400,6 +405,11 @@ pub fn cmd_pull(
         res.path.display(),
         format_bytes(res.total_bytes)
     );
+    if res.sha256_verified {
+        println!("SHA-256 doğrulandı: {}", res.sha256);
+    } else if let Some(warn) = res.warning {
+        eprintln!("{warn} (hesaplanan SHA-256: {})", res.sha256);
+    }
     Ok(())
 }
 

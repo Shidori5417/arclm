@@ -8,7 +8,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Cell, Clear, Gauge, Paragraph, Row, Sparkline, Table, Wrap,
 };
 
-use arclm_core::{FitStatus, HealthStatus, format_bytes};
+use arclm_core::{FitStatus, HealthStatus, format_bytes, non_loopback_host_warning};
 
 use super::theme::{self, Tok};
 use super::{App, DownloadField, Tab};
@@ -120,7 +120,7 @@ fn render_models_tab(f: &mut Frame<'_>, area: Rect, app: &App) {
         .enumerate()
         .map(|(i, m)| {
             let ngl_str = if m.vram.total_layers > 0 {
-                format!("{}/{}", m.vram.recommended_ngl, m.vram.total_layers)
+                format!("{}/{}", m.vram.recommended_ngl, m.vram.max_ngl())
             } else {
                 "—".to_owned()
             };
@@ -289,7 +289,7 @@ fn render_models_tab(f: &mut Frame<'_>, area: Rect, app: &App) {
             .label(format!(
                 "ngl {}/{} · {:.0}/{:.0} MiB",
                 vram.recommended_ngl,
-                vram.total_layers,
+                vram.max_ngl(),
                 vram.estimated_used_mib,
                 vram.budget_mib as f64
             ));
@@ -395,7 +395,7 @@ fn render_server_tab(f: &mut Frame<'_>, area: Rect, app: &App) {
         .as_ref()
         .map(|s| format!("PID {}", s.pid()))
         .unwrap_or_else(|| "—".to_owned());
-    let status_lines = vec![
+    let mut status_lines = vec![
         kv_line("Durum (/health)", app.health.label(), health_tok),
         kv_line("Süreç", &pid_str, Tok::Text),
         kv_line(
@@ -404,6 +404,12 @@ fn render_server_tab(f: &mut Frame<'_>, area: Rect, app: &App) {
             Tok::Accent,
         ),
     ];
+    if non_loopback_host_warning(&app.config.default_host).is_some() {
+        status_lines.push(Line::from(Span::styled(
+            "⚠ Ağa açık — kimlik doğrulamasız!",
+            theme::bold(Tok::Crit),
+        )));
+    }
     f.render_widget(
         Paragraph::new(status_lines).block(rounded_block(" Sunucu Durumu ", false)),
         top_cols[1],

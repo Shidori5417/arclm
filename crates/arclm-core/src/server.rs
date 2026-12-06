@@ -128,6 +128,37 @@ impl ServerParams {
     pub fn base_url(&self) -> String {
         format!("http://{}:{}", self.host, self.port)
     }
+
+    /// Dinleme adresinin yerel loopback (`127.0.0.1` / `localhost` / `::1`) olup olmadığını döndürür.
+    pub fn is_loopback_host(&self) -> bool {
+        is_loopback_host(&self.host)
+    }
+
+    /// `--host` yerel loopback (`127.0.0.1`) dışında bir değerse güvenlik uyarısı döndürür.
+    pub fn non_loopback_warning(&self) -> Option<String> {
+        non_loopback_host_warning(&self.host)
+    }
+}
+
+/// Verilen dinleme adresinin yerel loopback (`127.0.0.1`, `localhost`, `::1`) olup olmadığını kontrol eder.
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    )
+}
+
+/// Dinleme adresi `127.0.0.1` (yerel loopback) dışında ise `llama-server` kimlik doğrulamasızlığı
+/// hakkında uyarı metni döndürür.
+pub fn non_loopback_host_warning(host: &str) -> Option<String> {
+    if is_loopback_host(host) {
+        None
+    } else {
+        Some(format!(
+            "UYARI: llama-server '{host}' adresinde dinliyor; llama-server kimlik doğrulamasızdır \
+             ve ağdaki diğer cihazlar doğrudan erişebilir!"
+        ))
+    }
 }
 
 /// `/health` uç noktasından alınan sağlık durumu.
@@ -227,6 +258,9 @@ impl LlamaServer {
                 args.join(" ")
             ),
         );
+        if let Some(warn) = params.non_loopback_warning() {
+            push_log(&logs, format!("[arclm] {warn}"));
+        }
 
         if let Some(stdout) = child.stdout.take() {
             let logs_clone = Arc::clone(&logs);
@@ -476,6 +510,21 @@ llamacpp:tokens_predicted_seconds_total 4.0
         assert!(args.contains(&"4096".to_owned()));
         assert!(args.contains(&"8080".to_owned()));
         assert!(args.contains(&"8".to_owned()));
+        assert!(p.is_loopback_host());
+        assert!(p.non_loopback_warning().is_none());
+    }
+
+    #[test]
+    fn loopback_disi_host_uyarisi_uretilir() {
+        for safe in ["127.0.0.1", "localhost", "::1", "[::1]"] {
+            assert!(is_loopback_host(safe), "{safe} loopback olmalı");
+            assert!(non_loopback_host_warning(safe).is_none());
+        }
+        for exposed in ["0.0.0.0", "::", "192.168.1.42", "0.0.0.0 "] {
+            assert!(!is_loopback_host(exposed), "{exposed} loopback olmamalı");
+            let warn = non_loopback_host_warning(exposed).expect("uyarı dönmeli");
+            assert!(warn.contains("kimlik doğrulamasız"));
+        }
     }
 
     #[test]
