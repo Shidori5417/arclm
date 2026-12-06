@@ -5,15 +5,15 @@
 Intel Arc GPU'lar üzerinde `llama.cpp` ile yerel LLM çalıştırmayı yöneten terminal arayüzü (TUI) ve başsız CLI aracı. Rust (edition 2024) ve ratatui ile yazılmıştır.
 
 - **Model kütüphanesi:** Yerel GGUF dosyalarını tarar (`~/.local/share/arclm/models` + yapılandırma dizinleri), saf Rust GGUF v2/v3 ayrıştırıcısı ile mimari, parametre, kuantizasyon, katman ve bağlam bilgisini milisaniyeler içinde okur.
-- **8 GB VRAM katman tahmini:** Ağırlık boyutları, KV önbelleği (`f16` / `q8_0` / `q4_0`) ve Vulkan/SYCL hesaplama tamponunu hesaba katarak Intel Arc A750 (8 GB VRAM) için önerilen `--n-gpu-layers` değerini verir.
-- **Hugging Face indirme:** Depo ve dosya adıyla GGUF indirir; `.part` dosyası ve HTTP `Range` başlığı ile kaldığı yerden devam eder, ilerleme ve hız gösterir.
+- **8 GB VRAM katman tahmini:** Ağırlık boyutları (`output.weight` / bağlı `token_embd.weight` dahil, `token_embd` girişi CPU'da kalacak şekilde), KV önbelleği (`f16` / `q8_0` / `q4_0`) ve Vulkan/SYCL hesaplama tamponunu hesaba katarak Intel Arc A750 (8 GB VRAM) için önerilen `--n-gpu-layers` değerini verir (`llama.cpp` tam offload için `n_layer + 1` kuralı uygulanır).
+- **Hugging Face indirme:** Depo ve dosya adıyla GGUF indirir; `.part` dosyası ve HTTP `Range` (`Content-Range` ofset doğrulamalı) ile kaldığı yerden devam eder, indirme sonunda SHA-256 bütünlüğünü doğrular, ilerleme ve hız gösterir.
 - **`llama-server` yönetimi:** Süreci başlatır/durdurur (`ngl`, `ctx`, `threads`, `port`), canlı log paneli sunar, `/health` ve `/metrics` (Prometheus) uç noktalarından anlık prompt ve üretim `tok/s` değerlerini gösterir.
-- **Kıyaslama (benchmark) ve SQLite:** `llama-bench` çalıştırır, sonuçları SQLite veritabanına kaydeder ve model/ayar karşılaştırma tablosu sunar.
+- **Kıyaslama (benchmark) ve SQLite:** `llama-bench` çalıştırır, sonuçları SQLite veritabanına kaydeder ve model/ayar karşılaştırma tablosu sunar *(not: bu makinede `llama-bench` derli değildir; akış yalnızca mock ikiliyle test edilmiştir)*.
 - **Canlı Intel Arc GPU paneli:** Frekans (MHz), güç (W / limit), sıcaklık (°C), fan (RPM) ve `fdinfo` tabanlı VRAM kullanımını izler. Root gerektirmez.
 - **Başsız CLI:** `arclm list`, `arclm info`, `arclm serve`, `arclm bench`, `arclm pull` komutlarıyla scriptlerden ve SSH oturumlarından doğrudan kullanılabilir.
 
 **Birincil hedef:** Intel Arc A750 (DG2, 8 GB VRAM, `i915` sürücüsü, Arch / CachyOS) ve `llama.cpp` Vulkan arka ucu.
-**Durum:** v0.1 — kullanılabilir
+**Durum:** v0.1 — erken sürüm
 
 ## Kurulum
 
@@ -46,9 +46,11 @@ model_dirs = [
   "/home/noelbaba/Projeler/BasicShorts/models",
 ]
 llama_server_path = "/home/noelbaba/src/llama.cpp/build/bin/llama-server"
+# Ayrı derlenmesi gerekir (bu makinede varsayılan olarak mevcut değildir):
+# llama.cpp kök dizininde: `cmake --build build --target llama-bench`
 llama_bench_path = "/home/noelbaba/src/llama.cpp/build/bin/llama-bench"
 db_path = "/home/noelbaba/.local/share/arclm/arclm.db"
-default_host = "127.0.0.1"
+default_host = "127.0.0.1" # DİKKAT: llama-server kimlik doğrulamasızdır; 0.0.0.0 ağa açar
 default_port = 8080
 default_ctx = 4096
 default_threads = 8
@@ -57,7 +59,9 @@ vram_reserve_mib = 512
 hf_revision = "main"
 ```
 
-> **Not (`llama.cpp` arka ucu):** `arclm`, `llama-server` ikilisinin bulunduğu dizindeki `libggml-vulkan.so` / `libggml-sycl.so` kütüphanelerini (veya üst dizindeki `CMakeCache.txt` dosyasını) okuyarak etkin arka ucu otomatik tespit eder. `llama-bench` henüz derlenmediyse `llama.cpp` derleme dizininde `cmake --build build --target llama-bench` ile derleyip yolunu `llama_bench_path` olarak gösterebilirsiniz.
+> **Not (`llama.cpp` arka ucu ve `llama-bench`):** `arclm`, `llama-server` ikilisinin bulunduğu dizindeki `libggml-vulkan.so` / `libggml-sycl.so` kütüphanelerini (veya üst dizindeki `CMakeCache.txt` dosyasını) okuyarak etkin arka ucu otomatik tespit eder. Bu makinede `/home/noelbaba/src/llama.cpp/build/bin/llama-bench` derli değildir; kıyaslama akışı şu ana kadar yalnızca mock ikiliyle test edilmiştir. Gerçek kıyaslama için `llama.cpp` kök dizininde `cmake --build build --target llama-bench` komutuyla ayrıca derleyip `llama_bench_path` değerini doğrulayın.
+>
+> **Güvenlik notu (`llama-server`):** `llama-server` kimlik doğrulamasızdır. Varsayılan `default_host = "127.0.0.1"` yalnızca bu makineden erişime izin verir. `--host 0.0.0.0` veya ağ arayüzü adresi verildiğinde yerel ağdaki diğer cihazlar doğrudan erişebilir; `arclm` bu durumda hem CLI hem TUI'de uyarı gösterir.
 
 ## Kullanım
 
@@ -139,6 +143,13 @@ arclm/
 └── docs/
     └── YOL_HARITASI.md      # Aşama bazlı geliştirme yol haritası
 ```
+
+## Bilinen sınırlamalar
+
+- **`llama-bench` doğrulaması:** Geliştirme ortamında `/home/noelbaba/src/llama.cpp/build/bin/llama-bench` derli değildir; kıyaslama (`bench`) çalıştırma ve JSON ayrıştırma akışı yalnızca mock ikili ve örnek çıktıyla test edilmiştir. Gerçek kullanım için `llama.cpp` kök dizininde `cmake --build build --target llama-bench` ile derlenmesi gerekir.
+- **TUI testi:** Ratatui arayüzü yalnızca `ratatui::backend::TestBackend` ile otomatik test edilmiştir; gerçek bir TTY oturumunda uzun süreli etkileşimli kullanım, terminal yeniden boyutlandırma ve yoğun log akışı altında henüz doğrulanmamıştır.
+- **`llama-server` güvenliği:** `llama-server` kimlik doğrulamasızdır; `127.0.0.1` dışındaki dinleme adreslerinde (`0.0.0.0` vb.) erişim denetimi için ters vekil veya güvenlik duvarı kullanılmalıdır.
+- **VRAM tahmini:** `-ngl` ve MiB tahmini GGUF tensör boyutlarına, KV önbellek hesabına ve sabit hesaplama tamponu yaklaşımına dayanır; sürücü sürümüne, bağlam uzunluğuna ve paralel slot sayısına göre gerçek VRAM tüketimi farklılık gösterebilir.
 
 ## Kaynak atfı
 
