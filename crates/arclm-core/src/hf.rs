@@ -1,4 +1,5 @@
-//! Hugging Face Hub GGUF indiricisi: ilerleme bildirimi ve devam ettirme (HTTP Range).
+//! Hugging Face Hub GGUF indiricisi: ilerleme bildirimi, devam ettirme (HTTP Range),
+//! SHA-256 içerik doğrulaması ve HTTPS anahtar güvenliği.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -9,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, RANGE, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, RANGE, USER_AGENT};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 
@@ -58,6 +61,21 @@ impl DownloadRequest {
         format!("{base}/{repo}/resolve/{}/{file}", self.revision)
     }
 
+    /// Hugging Face tree API URL'sini üretir (`lfs.oid` SHA-256 sorgusu için).
+    pub fn tree_api_url(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        let repo = self.repo.trim_matches('/');
+        let file = self.filename.trim_start_matches('/');
+        let subdir = Path::new(file)
+            .parent()
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.is_empty());
+        match subdir {
+            Some(sub) => format!("{base}/api/models/{repo}/tree/{}/{sub}", self.revision),
+            None => format!("{base}/api/models/{repo}/tree/{}", self.revision),
+        }
+    }
+
     /// Hedef son dosya yolunu döndürür (dizin ayırıcılarını yalnızca taban ada indirger).
     pub fn dest_path(&self) -> PathBuf {
         let base_name = Path::new(&self.filename)
@@ -66,6 +84,33 @@ impl DownloadRequest {
             .unwrap_or("model.gguf");
         self.dest_dir.join(base_name)
     }
+}
+
+/// Token varsa taban URL'nin HTTPS (veya testler için yerel loopback) olduğunu doğrular.
+pub fn validate_token_transport(base_url: &str, token: Option<&str>) -> Result<()> {
+    let Some(tok) = token else {
+        return Ok(());
+    };
+    if tok.is_empty() {
+        return Ok(());
+    }
+    let parsed = reqwest::Url::parse(base_url)
+        .map_err(|e| Error::Download(format!("geçersiz taban URL ({base_url}): {e}")))?;
+    if parsed.scheme().eq_ignore_ascii_case("https") {
+        return Ok(());
+    }
+    let is_loopback = parsed.scheme().eq_ignore_ascii_case("http")
+        && matches!(
+            parsed.host_str(),
+            Some(h) if h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]"
+        );
+    if is_loopback {
+        return Ok(());
+    }
+    Err(Error::Download(format!(
+        "güvenlik hatası: HTTPS olmayan taban URL'ye ({base_url}) erişim anahtarı gönderilemez \
+         (yalnızca https:// veya yerel localhost/127.0.0.1 adresleri kabul edilir)"
+    )))
 }
 
 /// İndirme ilerleme bilgisi.
@@ -101,10 +146,17 @@ pub struct DownloadResult {
     pub total_bytes: u64,
     /// Önceki `.part` dosyasından devam edilip edilmediği.
     pub resumed: bool,
+    /// İndirilen dosyanın hesaplanan SHA-256 özeti (küçük harf onaltılık).
+    pub sha256: String,
+    /// Sunucudan alınan beklenen SHA-256 ile doğrulamanın başarılı olup olmadığı.
+    pub sha256_verified: bool,
+    /// Beklenen SHA-256 alınamadıysa kullanıcıya gösterilecek uyarı.
+    pub warning: Option<String>,
 }
 
 /// GGUF dosyasını Hugging Face'ten (veya mock sunucudan) indirir; `.part` dosyası
-/// varsa `Range` başlığıyla kaldığı yerden devam eder.
+/// varsa `Range` başlığıyla kaldığı yerden devam eder ve indirme sonunda SHA-256
+/// bütünlüğünü doğrular.
 pub fn download_gguf<F>(
     req: &DownloadRequest,
     cancel: Option<Arc<AtomicBool>>,
@@ -119,6 +171,8 @@ where
         ));
     }
 
+    validate_token_transport(&req.base_url, req.token.as_deref())?;
+
     std::fs::create_dir_all(&req.dest_dir).map_err(|source| Error::Io {
         path: req.dest_dir.clone(),
         source,
@@ -127,7 +181,7 @@ where
     let final_path = req.dest_path();
     let part_path = PathBuf::from(format!("{}.part", final_path.display()));
 
-    let existing_len = part_path.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut existing_len = part_path.metadata().map(|m| m.len()).unwrap_or(0);
     let url = req.resolve_url();
 
     let client = Client::builder()
@@ -135,28 +189,22 @@ where
         .build()
         .map_err(|e| Error::Download(format!("HTTP istemcisi kurulamadı: {e}")))?;
 
-    let mut http_req = client
-        .get(&url)
-        .header(USER_AGENT, format!("arclm/{}", env!("CARGO_PKG_VERSION")));
-
-    if let Some(tok) = &req.token {
-        http_req = http_req.header(AUTHORIZATION, format!("Bearer {tok}"));
-    }
-    if existing_len > 0 {
-        http_req = http_req.header(RANGE, format!("bytes={existing_len}-"));
-    }
-
-    let mut resp = http_req
-        .send()
-        .map_err(|e| Error::Download(format!("bağlantı hatası ({url}): {e}")))?;
-
-    let status = resp.status();
+    let mut resp = send_get(&client, &url, req.token.as_deref(), existing_len)?;
+    let mut status = resp.status();
 
     // 416 Range Not Satisfiable: `.part` dosyası zaten tamamlanmış olabilir veya geçersizdir.
     if status == StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 {
-        if let Some(total) = parse_content_range_total(resp.headers().get(CONTENT_RANGE))
+        let cr = parse_content_range(resp.headers().get(CONTENT_RANGE));
+        if let Some(total) = cr.and_then(|c| c.total)
             && total == existing_len
         {
+            let header_sha = extract_expected_sha256(resp.headers());
+            drop(resp);
+            let actual_sha = sha256_file(&part_path)?;
+            let expected_sha = header_sha.or_else(|| fetch_expected_sha256_from_tree(&client, req));
+            let (sha256_verified, warning) =
+                verify_sha256(&actual_sha, expected_sha.as_deref(), &part_path)?;
+
             std::fs::rename(&part_path, &final_path).map_err(|source| Error::Io {
                 path: final_path.clone(),
                 source,
@@ -171,6 +219,9 @@ where
                 path: final_path,
                 total_bytes: total,
                 resumed: true,
+                sha256: actual_sha,
+                sha256_verified,
+                warning,
             });
         }
         return Err(Error::Download(format!(
@@ -186,16 +237,47 @@ where
         )));
     }
 
+    // 206 Partial Content yanıtında Content-Range başlangıç ofsetinin mevcut `.part`
+    // boyutuna eşit olduğunu doğrula; uyuşmuyorsa `.part`'ı sil ve baştan indir.
+    if status == StatusCode::PARTIAL_CONTENT && existing_len > 0 {
+        let range_start =
+            parse_content_range(resp.headers().get(CONTENT_RANGE)).and_then(|cr| cr.start);
+        if range_start != Some(existing_len) {
+            drop(resp);
+            if part_path.exists() {
+                std::fs::remove_file(&part_path).map_err(|source| Error::Io {
+                    path: part_path.clone(),
+                    source,
+                })?;
+            }
+            existing_len = 0;
+            resp = send_get(&client, &url, req.token.as_deref(), 0)?;
+            status = resp.status();
+            if !status.is_success() {
+                return Err(Error::Download(format!(
+                    "baştan indirme başarısız (HTTP {}): {url}",
+                    status.as_u16()
+                )));
+            }
+        }
+    }
+
     let resumed = status == StatusCode::PARTIAL_CONTENT && existing_len > 0;
+    let header_sha = extract_expected_sha256(resp.headers());
     let total_bytes = if resumed {
-        parse_content_range_total(resp.headers().get(CONTENT_RANGE)).or_else(|| {
-            parse_content_length(resp.headers().get(CONTENT_LENGTH)).map(|rem| existing_len + rem)
-        })
+        parse_content_range(resp.headers().get(CONTENT_RANGE))
+            .and_then(|cr| cr.total)
+            .or_else(|| {
+                parse_content_length(resp.headers().get(CONTENT_LENGTH))
+                    .map(|rem| existing_len + rem)
+            })
     } else {
         parse_content_length(resp.headers().get(CONTENT_LENGTH))
     };
 
+    let mut hasher = Sha256::new();
     let mut file: File = if resumed {
+        hash_file_into(&part_path, &mut hasher)?;
         OpenOptions::new()
             .create(true)
             .append(true)
@@ -243,6 +325,7 @@ where
             path: part_path.clone(),
             source,
         })?;
+        hasher.update(&buf[..n]);
         downloaded += n as u64;
 
         if last_report.elapsed() >= Duration::from_millis(100) {
@@ -263,6 +346,7 @@ where
         source,
     })?;
     drop(file);
+    drop(resp);
 
     if let Some(expected) = total_bytes
         && downloaded != expected
@@ -271,6 +355,11 @@ where
             "eksik indirme: {downloaded}/{expected} bayt alındı (tekrar çalıştırarak devam edebilirsiniz)"
         )));
     }
+
+    let actual_sha = encode_hex_lower(&hasher.finalize());
+    let expected_sha = header_sha.or_else(|| fetch_expected_sha256_from_tree(&client, req));
+    let (sha256_verified, warning) =
+        verify_sha256(&actual_sha, expected_sha.as_deref(), &part_path)?;
 
     std::fs::rename(&part_path, &final_path).map_err(|source| Error::Io {
         path: final_path.clone(),
@@ -290,18 +379,207 @@ where
         path: final_path,
         total_bytes: downloaded,
         resumed,
+        sha256: actual_sha,
+        sha256_verified,
+        warning,
     })
+}
+
+fn send_get(
+    client: &Client,
+    url: &str,
+    token: Option<&str>,
+    range_start: u64,
+) -> Result<reqwest::blocking::Response> {
+    let mut http_req = client
+        .get(url)
+        .header(USER_AGENT, format!("arclm/{}", env!("CARGO_PKG_VERSION")));
+
+    if let Some(tok) = token
+        && !tok.is_empty()
+    {
+        http_req = http_req.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    if range_start > 0 {
+        http_req = http_req.header(RANGE, format!("bytes={range_start}-"));
+    }
+
+    http_req
+        .send()
+        .map_err(|e| Error::Download(format!("bağlantı hatası ({url}): {e}")))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContentRange {
+    start: Option<u64>,
+    end: Option<u64>,
+    total: Option<u64>,
 }
 
 fn parse_content_length(val: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
     val?.to_str().ok()?.trim().parse().ok()
 }
 
-/// `Content-Range: bytes 100-199/200` veya `bytes */200` başlığından toplam boyutu çıkarır.
-fn parse_content_range_total(val: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
-    let s = val?.to_str().ok()?;
-    let (_, total) = s.rsplit_once('/')?;
-    total.trim().parse().ok()
+/// `Content-Range: bytes 100-199/200`, `bytes 100-199/*` veya `bytes */200` başlığını ayrıştırır.
+fn parse_content_range(val: Option<&reqwest::header::HeaderValue>) -> Option<ContentRange> {
+    let raw = val?.to_str().ok()?.trim();
+    let rest = raw
+        .strip_prefix("bytes ")
+        .or_else(|| raw.strip_prefix("BYTES "))?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let total_str = total_part.trim();
+    let total = if total_str == "*" {
+        None
+    } else {
+        Some(total_str.parse::<u64>().ok()?)
+    };
+    let range_str = range_part.trim();
+    if range_str == "*" {
+        return Some(ContentRange {
+            start: None,
+            end: None,
+            total,
+        });
+    }
+    let (start_s, end_s) = range_str.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if start > end {
+        return None;
+    }
+    Some(ContentRange {
+        start: Some(start),
+        end: Some(end),
+        total,
+    })
+}
+
+/// `X-Linked-Etag` veya `ETag` başlığından 64 karakterlik SHA-256 değerini çıkarır.
+fn extract_expected_sha256(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get("x-linked-etag")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_sha256_etag)
+        .or_else(|| {
+            headers
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_sha256_etag)
+        })
+}
+
+fn parse_sha256_etag(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix("W/")
+        .or_else(|| s.strip_prefix("w/"))
+        .unwrap_or(s);
+    let s = s.trim_matches('"');
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(s.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HfTreeEntry {
+    path: String,
+    lfs: Option<HfLfsMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HfLfsMeta {
+    oid: String,
+}
+
+/// `X-Linked-Etag` / `ETag` alınamadığında Hugging Face tree API'den `lfs.oid` SHA-256 sorgular.
+fn fetch_expected_sha256_from_tree(client: &Client, req: &DownloadRequest) -> Option<String> {
+    let url = req.tree_api_url();
+    let mut http_req = client
+        .get(&url)
+        .timeout(Duration::from_secs(5))
+        .header(USER_AGENT, format!("arclm/{}", env!("CARGO_PKG_VERSION")));
+    if let Some(tok) = &req.token
+        && !tok.is_empty()
+    {
+        http_req = http_req.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let resp = http_req.send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let entries: Vec<HfTreeEntry> = resp.json().ok()?;
+    let target = req.filename.trim_start_matches('/');
+    entries
+        .into_iter()
+        .find(|e| e.path == target)
+        .and_then(|e| e.lfs)
+        .and_then(|lfs| parse_sha256_etag(&lfs.oid))
+}
+
+fn verify_sha256(
+    actual_sha: &str,
+    expected_sha: Option<&str>,
+    part_path: &Path,
+) -> Result<(bool, Option<String>)> {
+    match expected_sha {
+        Some(expected) => {
+            if expected.eq_ignore_ascii_case(actual_sha) {
+                Ok((true, None))
+            } else {
+                Err(Error::Download(format!(
+                    "SHA-256 doğrulama başarısız: beklenen {expected}, hesaplanan {actual_sha} \
+                     (.part dosyası yeniden adlandırılmadı: {})",
+                    part_path.display()
+                )))
+            }
+        }
+        None => Ok((
+            false,
+            Some(
+                "Uyarı: sunucudan beklenen SHA-256 alınamadı; içerik bütünlük doğrulaması atlandı."
+                    .to_owned(),
+            ),
+        )),
+    }
+}
+
+fn hash_file_into(path: &Path, hasher: &mut Sha256) -> Result<u64> {
+    let mut f = File::open(path).map_err(|source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok(total)
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut hasher = Sha256::new();
+    hash_file_into(path, &mut hasher)?;
+    Ok(encode_hex_lower(&hasher.finalize()))
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -403,6 +681,9 @@ mod tests {
         assert_eq!(res.total_bytes, payload.len() as u64);
         assert!(progress_calls >= 2);
         assert_eq!(std::fs::read(&res.path).expect("oku"), payload);
+        // Mock ETag göndermediği için doğrulama atlandı uyarısı üretilmeli
+        assert!(!res.sha256_verified);
+        assert!(res.warning.is_some());
     }
 
     #[test]
@@ -450,5 +731,327 @@ mod tests {
         let err = download_gguf(&req, None, |_| {}).expect_err("404 dönmeli");
         server.join().expect("server");
         assert!(err.to_string().contains("404"));
+    }
+
+    fn sha256_bytes(data: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(data);
+        encode_hex_lower(&h.finalize())
+    }
+
+    #[test]
+    fn mock_sha256_dogru_hash_basarili() {
+        let payload: Vec<u8> = (0..8192).map(|i| ((i * 13) % 251) as u8).collect();
+        let expected_sha = sha256_bytes(&payload);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let payload_srv = payload.clone();
+        let sha_srv = expected_sha.clone();
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap_or(0);
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Linked-Etag: \"{sha_srv}\"\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload_srv);
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let req = DownloadRequest {
+            base_url: format!("http://{addr}"),
+            repo: "org/repo".into(),
+            filename: "ok.gguf".into(),
+            revision: "main".into(),
+            dest_dir: tmp.path().to_path_buf(),
+            token: None,
+        };
+
+        let res = download_gguf(&req, None, |_| {}).expect("doğru SHA-256 başarılı olmalı");
+        server.join().expect("server");
+
+        assert!(res.sha256_verified);
+        assert!(res.warning.is_none());
+        assert_eq!(res.sha256, expected_sha);
+        assert_eq!(std::fs::read(&res.path).expect("oku"), payload);
+    }
+
+    #[test]
+    fn mock_sha256_yanlis_hash_hata_ve_part_korunur() {
+        let payload: Vec<u8> = b"gercek gguf icerigi".to_vec();
+        let wrong_sha = "0".repeat(64);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let payload_srv = payload.clone();
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap_or(0);
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"{wrong_sha}\"\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload_srv);
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let req = DownloadRequest {
+            base_url: format!("http://{addr}"),
+            repo: "org/repo".into(),
+            filename: "bozuk.gguf".into(),
+            revision: "main".into(),
+            dest_dir: tmp.path().to_path_buf(),
+            token: None,
+        };
+
+        let err = download_gguf(&req, None, |_| {}).expect_err("yanlış SHA-256 hata vermeli");
+        server.join().expect("server");
+
+        assert!(err.to_string().contains("SHA-256"));
+        assert!(!tmp.path().join("bozuk.gguf").exists());
+        assert!(tmp.path().join("bozuk.gguf.part").exists());
+    }
+
+    #[test]
+    fn mock_sha256_tree_api_yedek_dogrulama() {
+        let payload: Vec<u8> = (0..4096).map(|i| (i % 199) as u8).collect();
+        let expected_sha = sha256_bytes(&payload);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let payload_srv = payload.clone();
+        let sha_srv = expected_sha.clone();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    loop {
+                        let mut line = String::new();
+                        let n = reader.read_line(&mut line).unwrap_or(0);
+                        if n == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                    }
+                    if path == "/org/repo/resolve/main/tree.gguf" {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&payload_srv);
+                    } else if path == "/api/models/org/repo/tree/main" {
+                        let body =
+                            format!(r#"[{{"path":"tree.gguf","lfs":{{"oid":"{sha_srv}"}}}}]"#);
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let req = DownloadRequest {
+            base_url: format!("http://{addr}"),
+            repo: "org/repo".into(),
+            filename: "tree.gguf".into(),
+            revision: "main".into(),
+            dest_dir: tmp.path().to_path_buf(),
+            token: None,
+        };
+
+        let res = download_gguf(&req, None, |_| {}).expect("tree API ile doğrulanmalı");
+        server.join().expect("server");
+
+        assert!(res.sha256_verified);
+        assert!(res.warning.is_none());
+        assert_eq!(res.sha256, expected_sha);
+    }
+
+    #[test]
+    fn mock_206_content_range_ofset_uyusmazligi_bastan_indirir() {
+        let payload: Vec<u8> = (0..10_000).map(|i| ((i * 5 + 3) % 256) as u8).collect();
+        let expected_sha = sha256_bytes(&payload);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let payload_srv = payload.clone();
+        let sha_srv = expected_sha.clone();
+        let server = thread::spawn(move || {
+            let mut saw_second_without_range = false;
+            for req_idx in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    let mut has_range = false;
+                    loop {
+                        let mut line = String::new();
+                        let n = reader.read_line(&mut line).unwrap_or(0);
+                        if n == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if line.to_ascii_lowercase().starts_with("range:") {
+                            has_range = true;
+                        }
+                    }
+
+                    if req_idx == 0 {
+                        // İstemci 4000 beklerken kasten 1000 ofsetli 206 dön
+                        assert!(has_range);
+                        let bad_slice = &payload_srv[1000..];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 1000-{}/{}\r\nConnection: close\r\n\r\n",
+                            bad_slice.len(),
+                            payload_srv.len() - 1,
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(bad_slice);
+                    } else {
+                        saw_second_without_range = !has_range;
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Linked-Etag: \"{sha_srv}\"\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&payload_srv);
+                    }
+                }
+            }
+            saw_second_without_range
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let part_path = tmp.path().join("mismatch.gguf.part");
+        // Bozuk/uyumsuz 4000 baytlık ön parça
+        std::fs::write(&part_path, vec![0xAAu8; 4000]).expect("part yaz");
+
+        let req = DownloadRequest {
+            base_url: format!("http://{addr}"),
+            repo: "org/repo".into(),
+            filename: "mismatch.gguf".into(),
+            revision: "main".into(),
+            dest_dir: tmp.path().to_path_buf(),
+            token: None,
+        };
+
+        let res = download_gguf(&req, None, |_| {}).expect("baştan indirip başarılı olmalı");
+        let saw_clean_retry = server.join().expect("server");
+
+        assert!(
+            saw_clean_retry,
+            "ikinci istek Range başlığı olmadan gitmeli"
+        );
+        assert!(!res.resumed);
+        assert!(res.sha256_verified);
+        assert!(!part_path.exists());
+        assert_eq!(std::fs::read(&res.path).expect("oku"), payload);
+    }
+
+    #[test]
+    fn https_olmayan_uzak_url_token_reddedilir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for bad_url in [
+            "http://example.com",
+            "http://huggingface.co",
+            "http://localhost.evil.com",
+            "http://192.168.1.50:8080",
+        ] {
+            let req = DownloadRequest {
+                base_url: bad_url.to_owned(),
+                repo: "org/repo".into(),
+                filename: "m.gguf".into(),
+                revision: "main".into(),
+                dest_dir: tmp.path().to_path_buf(),
+                token: Some("hf_gizli_anahtar".into()),
+            };
+            let err = download_gguf(&req, None, |_| {})
+                .expect_err("HTTPS olmayan uzak URL token ile reddedilmeli");
+            assert!(
+                err.to_string().contains("HTTPS"),
+                "beklenen HTTPS hatası ({bad_url}): {err}"
+            );
+        }
+
+        assert!(validate_token_transport("https://huggingface.co", Some("hf_tok")).is_ok());
+        assert!(validate_token_transport("http://localhost:8080", Some("hf_tok")).is_ok());
+        assert!(validate_token_transport("http://127.0.0.1:1234", Some("hf_tok")).is_ok());
+    }
+
+    #[test]
+    fn mock_localhost_http_token_izin_verilir() {
+        let payload = b"yerel-test-token".to_vec();
+        let expected_sha = sha256_bytes(&payload);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let payload_srv = payload.clone();
+        let sha_srv = expected_sha.clone();
+        let server = thread::spawn(move || {
+            let mut got_auth = false;
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap_or(0);
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if line.trim() == "authorization: Bearer hf_local_ok"
+                        || line.trim() == "Authorization: Bearer hf_local_ok"
+                    {
+                        got_auth = true;
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Linked-Etag: \"{sha_srv}\"\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload_srv);
+            }
+            got_auth
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let req = DownloadRequest {
+            base_url: format!("http://{addr}"),
+            repo: "org/repo".into(),
+            filename: "tok.gguf".into(),
+            revision: "main".into(),
+            dest_dir: tmp.path().to_path_buf(),
+            token: Some("hf_local_ok".into()),
+        };
+
+        let res = download_gguf(&req, None, |_| {}).expect("localhost http+token kabul edilmeli");
+        let got_auth = server.join().expect("server");
+        assert!(got_auth);
+        assert!(res.sha256_verified);
     }
 }
