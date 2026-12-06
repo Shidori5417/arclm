@@ -1,0 +1,24 @@
+[package]
+name = "arclm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Intel Arc GPU için llama.cpp TUI ve CLI yerel LLM yöneticisi"
+
+[[bin]]
+name = "arclm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+arclm-core = { path = "../arclm-core" }
+chrono.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

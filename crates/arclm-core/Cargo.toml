@@ -1,0 +1,19 @@
+[package]
+name = "arclm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Intel Arc GPU üzerinde llama.cpp yerel LLM yönetimi çekirdek kütüphanesi"
+
+[dependencies]
+chrono.workspace = true
+dirs.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
