@@ -1,0 +1,10 @@
+# Read by github.com/Shidori5417 (profile README) and the portfolio site.
+# Edit when the project's state changes; no need to touch it otherwise.
+# status: active | prototype | released | maintenance | paused | archived
+status: prototype
+focus:
+  en: "New and early: llama.cpp manager TUI for Intel Arc (GGUF parser, VRAM offload estimates, Hugging Face downloader)."
+  tr: "Yeni ve erken sürüm: Intel Arc için llama.cpp yöneticisi TUI (GGUF ayrıştırıcı, VRAM offload tahmini, Hugging Face indirici)."
+note:
+  en: "Early release; expect rough edges."
+  tr: "Erken sürüm; pürüzler olabilir."
