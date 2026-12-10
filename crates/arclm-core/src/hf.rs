@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use fs2::FileExt;
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, RANGE, USER_AGENT};
@@ -193,15 +194,17 @@ where
             path: lock_path.clone(),
             source,
         })?;
-    guard.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => {
-            Error::Download("bu hedef için indirme zaten sürüyor".to_owned())
-        }
-        std::fs::TryLockError::Error(source) => Error::Io {
-            path: lock_path,
-            source,
-        },
-    })?;
+    guard
+        .try_lock_exclusive()
+        .map_err(|source| match source.kind() {
+            std::io::ErrorKind::WouldBlock => {
+                Error::Download("bu hedef için indirme zaten sürüyor".to_owned())
+            }
+            _ => Error::Io {
+                path: lock_path,
+                source,
+            },
+        })?;
     let mut existing_len = part_path.metadata().map(|m| m.len()).unwrap_or(0);
     let url = req.resolve_url();
 
@@ -684,6 +687,23 @@ mod tests {
         });
 
         (base_url, handle)
+    }
+
+    #[test]
+    fn ikinci_indirme_mevcut_kismi_dosyayi_korur() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut req = DownloadRequest::huggingface("org/repo", "locked.gguf", temp.path());
+        req.token = None;
+        let part = temp.path().join("locked.gguf.part");
+        std::fs::write(&part, b"partial").expect("write partial");
+        let lock = File::create(temp.path().join("locked.gguf.part.lock")).expect("open lock");
+        lock.try_lock_exclusive().expect("acquire lock");
+
+        let result = download_gguf(&req, None, |_| {});
+        assert!(
+            matches!(result, Err(Error::Download(message)) if message.contains("zaten sürüyor"))
+        );
+        assert_eq!(std::fs::read(part).expect("read partial"), b"partial");
     }
 
     #[test]
