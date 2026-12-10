@@ -181,6 +181,27 @@ where
     let final_path = req.dest_path();
     let part_path = PathBuf::from(format!("{}.part", final_path.display()));
 
+    // Kilit dosyası yerinde kalır; süreç sonlandığında işletim sistemi kilidi bırakır.
+    let lock_path = PathBuf::from(format!("{}.lock", part_path.display()));
+    let guard = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|source| Error::Io {
+            path: lock_path.clone(),
+            source,
+        })?;
+    guard.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => {
+            Error::Download("bu hedef için indirme zaten sürüyor".to_owned())
+        }
+        std::fs::TryLockError::Error(source) => Error::Io {
+            path: lock_path,
+            source,
+        },
+    })?;
     let mut existing_len = part_path.metadata().map(|m| m.len()).unwrap_or(0);
     let url = req.resolve_url();
 
