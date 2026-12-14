@@ -20,6 +20,13 @@ use crate::error::{Error, Result};
 /// Varsayılan Hugging Face Hub taban URL'si.
 pub const DEFAULT_HF_BASE_URL: &str = "https://huggingface.co";
 
+/// Sunucudan bu süre boyunca hiç veri gelmezse (yanıt başlığı beklerken veya akış okurken)
+/// indirme kesilir. Süre toplam indirmeye değil, her bir okuma beklemesine uygulanır.
+const BOSTA_ZAMAN_ASIMI: Duration = Duration::from_secs(30);
+
+/// İptal bayrağının bloklayıcı ağ beklemesi sırasında ne sıklıkla yoklanacağı.
+const IPTAL_YOKLAMA_ARALIGI: Duration = Duration::from_millis(100);
+
 /// İndirme isteği parametreleri.
 #[derive(Debug, Clone)]
 pub struct DownloadRequest {
@@ -158,9 +165,25 @@ pub struct DownloadResult {
 /// GGUF dosyasını Hugging Face'ten (veya mock sunucudan) indirir; `.part` dosyası
 /// varsa `Range` başlığıyla kaldığı yerden devam eder ve indirme sonunda SHA-256
 /// bütünlüğünü doğrular.
+///
+/// Sunucu 30 sn boyunca veri göndermezse indirme hata ile biter; `cancel` bayrağı
+/// ağ beklemesi sürerken bile ~100 ms içinde fark edilir.
 pub fn download_gguf<F>(
     req: &DownloadRequest,
     cancel: Option<Arc<AtomicBool>>,
+    on_progress: F,
+) -> Result<DownloadResult>
+where
+    F: FnMut(&DownloadProgress),
+{
+    download_gguf_zaman_asimli(req, cancel, BOSTA_ZAMAN_ASIMI, on_progress)
+}
+
+/// [`download_gguf`] ile aynıdır; boşta zaman aşımı parametre olarak verilir (testler için).
+fn download_gguf_zaman_asimli<F>(
+    req: &DownloadRequest,
+    cancel: Option<Arc<AtomicBool>>,
+    bosta_zaman_asimi: Duration,
     mut on_progress: F,
 ) -> Result<DownloadResult>
 where
@@ -210,10 +233,19 @@ where
 
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(20))
+        // Bloklayıcı reqwest'te `timeout`, yanıt başlığı beklemesine ve her `Response::read`
+        // çağrısına ayrı ayrı uygulanır (toplam indirme süresine değil): takılan sunucuyu keser.
+        .timeout(bosta_zaman_asimi)
         .build()
         .map_err(|e| Error::Download(format!("HTTP istemcisi kurulamadı: {e}")))?;
 
-    let mut resp = send_get(&client, &url, req.token.as_deref(), existing_len)?;
+    let mut resp = send_get_iptal_edilebilir(
+        &client,
+        &url,
+        req.token.as_deref(),
+        existing_len,
+        cancel.as_ref(),
+    )?;
     let mut status = resp.status();
 
     // 416 Range Not Satisfiable: `.part` dosyası zaten tamamlanmış olabilir veya geçersizdir.
@@ -275,7 +307,8 @@ where
                 })?;
             }
             existing_len = 0;
-            resp = send_get(&client, &url, req.token.as_deref(), 0)?;
+            resp =
+                send_get_iptal_edilebilir(&client, &url, req.token.as_deref(), 0, cancel.as_ref())?;
             status = resp.status();
             if !status.is_success() {
                 return Err(Error::Download(format!(
@@ -321,7 +354,6 @@ where
     let session_start_bytes = downloaded;
     let started = Instant::now();
     let mut last_report = Instant::now();
-    let mut buf = vec![0u8; 64 * 1024];
 
     on_progress(&DownloadProgress {
         downloaded_bytes: downloaded,
@@ -330,26 +362,48 @@ where
         resumed,
     });
 
+    // Bloklayıcı `resp.read` çağrısı iptal bayrağını yoklayamaz; bu yüzden okuma ayrı bir
+    // iş parçacığında yapılır ve ana döngü kanalı kısa aralıklarla bekleyip bayrağa bakar.
+    // Takılan sunucuda okuma iş parçacığı en geç `bosta_zaman_asimi` sonra hata ile sonlanır.
+    let akis = akisi_baslat(resp);
+
     loop {
-        if cancel
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
-        {
+        if iptal_istendi(cancel.as_ref()) {
             let _ = file.flush();
             return Err(Error::Cancelled);
         }
 
-        let n = resp
-            .read(&mut buf)
-            .map_err(|e| Error::Download(format!("akış okuma hatası: {e}")))?;
-        if n == 0 {
+        let parca = match akis.recv_timeout(IPTAL_YOKLAMA_ARALIGI) {
+            Ok(Ok(parca)) => parca,
+            Ok(Err(e)) => {
+                let _ = file.flush();
+                return Err(if zaman_asimi_mi(&e) {
+                    Error::Download(format!(
+                        "sunucu {} sn boyunca veri göndermedi, indirme kesildi \
+                         (tekrar çalıştırarak devam edebilirsiniz)",
+                        bosta_zaman_asimi.as_secs_f64().round()
+                    ))
+                } else {
+                    Error::Download(format!("akış okuma hatası: {e}"))
+                });
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = file.flush();
+                return Err(Error::Download(
+                    "akış okuma iş parçacığı beklenmedik biçimde sonlandı".to_owned(),
+                ));
+            }
+        };
+        if parca.is_empty() {
             break;
         }
-        file.write_all(&buf[..n]).map_err(|source| Error::Io {
+        let n = parca.len();
+        file.write_all(&parca).map_err(|source| Error::Io {
             path: part_path.clone(),
             source,
         })?;
-        hasher.update(&buf[..n]);
+        hasher.update(&parca);
         downloaded += n as u64;
 
         if last_report.elapsed() >= Duration::from_millis(100) {
@@ -370,7 +424,6 @@ where
         source,
     })?;
     drop(file);
-    drop(resp);
 
     if let Some(expected) = total_bytes
         && downloaded != expected
@@ -407,6 +460,81 @@ where
         sha256_verified,
         warning,
     })
+}
+
+/// reqwest'in okuma zaman aşımı `io::Error` içine sarılı gelir; bunu diğer okuma hatalarından ayırır.
+fn zaman_asimi_mi(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::TimedOut
+        || e.get_ref()
+            .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_timeout)
+}
+
+fn iptal_istendi(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Yanıt gövdesini ayrı bir iş parçacığında okur ve 64 KiB'a kadar parçaları kanaldan iletir.
+/// Akış sonunda boş bir parça, okuma hatasında `Err` gönderilir. Alıcı bırakılırsa
+/// (iptal veya hata) iş parçacığı bir sonraki parçada ya da zaman aşımında kendiliğinden biter.
+fn akisi_baslat(
+    mut resp: reqwest::blocking::Response,
+) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(4);
+    std::thread::spawn(move || {
+        loop {
+            let mut buf = vec![0u8; 64 * 1024];
+            let mesaj = match resp.read(&mut buf) {
+                Ok(0) => Ok(Vec::new()),
+                Ok(n) => {
+                    buf.truncate(n);
+                    Ok(buf)
+                }
+                Err(e) => Err(e),
+            };
+            let son = !matches!(&mesaj, Ok(parca) if !parca.is_empty());
+            if tx.send(mesaj).is_err() || son {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// [`send_get`]'i ayrı iş parçacığında çalıştırır; yanıt başlığı beklenirken iptal
+/// bayrağı ~100 ms içinde fark edilir.
+fn send_get_iptal_edilebilir(
+    client: &Client,
+    url: &str,
+    token: Option<&str>,
+    range_start: u64,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<reqwest::blocking::Response> {
+    if iptal_istendi(cancel) {
+        return Err(Error::Cancelled);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let client = client.clone();
+    let url_sahip = url.to_owned();
+    let token = token.map(str::to_owned);
+    std::thread::spawn(move || {
+        let _ = tx.send(send_get(&client, &url_sahip, token.as_deref(), range_start));
+    });
+    loop {
+        match rx.recv_timeout(IPTAL_YOKLAMA_ARALIGI) {
+            Ok(sonuc) => return sonuc,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if iptal_istendi(cancel) {
+                    return Err(Error::Cancelled);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Error::Download(format!(
+                    "bağlantı iş parçacığı beklenmedik biçimde sonlandı ({url})"
+                )));
+            }
+        }
+    }
 }
 
 fn send_get(
@@ -1165,5 +1293,156 @@ mod tests {
         let got_auth = server.join().expect("server");
         assert!(got_auth);
         assert!(res.sha256_verified);
+    }
+
+    /// Takılan sunucu: isteği okur; `govde_baslat` ise başlık + `ilk_parca` yollar, sonra
+    /// bağlantıyı açık tutup hiçbir şey göndermez. `birak` kanalı kapanınca (veya 15 sn sonra) biter.
+    fn spawn_takilan_sunucu(
+        govde_baslat: bool,
+        ilk_parca: Vec<u8>,
+    ) -> (String, std::sync::mpsc::Sender<()>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (birak_tx, birak_rx) = std::sync::mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap_or(0);
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            if govde_baslat {
+                let header = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&ilk_parca);
+                let _ = stream.flush();
+            }
+            // Bağlantıyı açık tutarak takılmayı taklit et.
+            let _ = birak_rx.recv_timeout(Duration::from_secs(15));
+        });
+        (format!("http://{addr}"), birak_tx, handle)
+    }
+
+    fn takilan_istek(base_url: String, dest: &Path) -> DownloadRequest {
+        DownloadRequest {
+            base_url,
+            repo: "org/repo".into(),
+            filename: "takildi.gguf".into(),
+            revision: "main".into(),
+            dest_dir: dest.to_path_buf(),
+            token: None,
+        }
+    }
+
+    #[test]
+    fn mock_veri_kesilince_bosta_zaman_asimi_ile_hata_doner() {
+        let (base_url, birak, server) = spawn_takilan_sunucu(true, vec![7u8; 4096]);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let req = takilan_istek(base_url, tmp.path());
+
+        let t0 = Instant::now();
+        let res = download_gguf_zaman_asimli(&req, None, Duration::from_millis(400), |_| {});
+        let gecen = t0.elapsed();
+        drop(birak);
+        server.join().expect("server");
+
+        assert!(
+            matches!(&res, Err(Error::Download(m)) if m.contains("veri göndermedi")),
+            "beklenmeyen sonuç: {res:?}"
+        );
+        assert!(
+            gecen < Duration::from_secs(10),
+            "çok geç kesildi: {gecen:?}"
+        );
+        // Gelen kısım .part dosyasında kalır; sonraki çalıştırma devam edebilir.
+        let part = std::fs::read(tmp.path().join("takildi.gguf.part")).expect("part");
+        assert_eq!(part.len(), 4096);
+        // Kilit serbest bırakılmış olmalı.
+        let lock = File::create(tmp.path().join("takildi.gguf.part.lock")).expect("lock");
+        lock.try_lock_exclusive().expect("kilit serbest olmalı");
+    }
+
+    #[test]
+    fn mock_yanit_basligi_gelmezse_bosta_zaman_asimi_ile_hata_doner() {
+        let (base_url, birak, server) = spawn_takilan_sunucu(false, Vec::new());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let req = takilan_istek(base_url, tmp.path());
+
+        let t0 = Instant::now();
+        let res = download_gguf_zaman_asimli(&req, None, Duration::from_millis(400), |_| {});
+        let gecen = t0.elapsed();
+        drop(birak);
+        server.join().expect("server");
+
+        assert!(
+            matches!(&res, Err(Error::Download(m)) if m.contains("bağlantı hatası")),
+            "beklenmeyen sonuç: {res:?}"
+        );
+        assert!(
+            gecen < Duration::from_secs(10),
+            "çok geç kesildi: {gecen:?}"
+        );
+    }
+
+    /// Zaman aşımı çok uzun olsa bile (30 sn) iptal bayrağı okuma beklemesini hemen bozmalı.
+    #[test]
+    fn mock_iptal_akis_okuma_beklerken_hemen_etkili_olur() {
+        let (base_url, birak, server) = spawn_takilan_sunucu(true, vec![1u8; 2048]);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let req = takilan_istek(base_url, tmp.path());
+        let iptal = Arc::new(AtomicBool::new(false));
+
+        let bayrak = iptal.clone();
+        let iptalci = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            bayrak.store(true, Ordering::Relaxed);
+        });
+
+        let t0 = Instant::now();
+        let res = download_gguf_zaman_asimli(&req, Some(iptal), Duration::from_secs(30), |_| {});
+        let gecen = t0.elapsed();
+        iptalci.join().expect("iptalci");
+        drop(birak);
+        server.join().expect("server");
+
+        assert!(matches!(res, Err(Error::Cancelled)), "beklenmeyen: {res:?}");
+        assert!(
+            gecen < Duration::from_secs(5),
+            "iptal 30 sn'lik zaman aşımını beklememeli: {gecen:?}"
+        );
+        let lock = File::create(tmp.path().join("takildi.gguf.part.lock")).expect("lock");
+        lock.try_lock_exclusive().expect("kilit serbest olmalı");
+    }
+
+    #[test]
+    fn mock_iptal_yanit_basligi_beklerken_hemen_etkili_olur() {
+        let (base_url, birak, server) = spawn_takilan_sunucu(false, Vec::new());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let req = takilan_istek(base_url, tmp.path());
+        let iptal = Arc::new(AtomicBool::new(false));
+
+        let bayrak = iptal.clone();
+        let iptalci = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            bayrak.store(true, Ordering::Relaxed);
+        });
+
+        let t0 = Instant::now();
+        let res = download_gguf_zaman_asimli(&req, Some(iptal), Duration::from_secs(30), |_| {});
+        let gecen = t0.elapsed();
+        iptalci.join().expect("iptalci");
+        drop(birak);
+        server.join().expect("server");
+
+        assert!(matches!(res, Err(Error::Cancelled)), "beklenmeyen: {res:?}");
+        assert!(
+            gecen < Duration::from_secs(5),
+            "iptal 30 sn'lik zaman aşımını beklememeli: {gecen:?}"
+        );
     }
 }
